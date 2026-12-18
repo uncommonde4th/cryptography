@@ -117,6 +117,14 @@ uint64_t hash_file_fnv1a(const fs::path &path) {
   return hash;
 }
 
+constexpr std::array modes = {
+    lab1::cipher_mode::ecb, lab1::cipher_mode::cbc, lab1::cipher_mode::pcbc,
+    lab1::cipher_mode::cfb, lab1::cipher_mode::ofb, lab1::cipher_mode::ctr,
+    lab1::cipher_mode::random_delta};
+constexpr std::array pads = {
+    lab1::padding_mode::zeros, lab1::padding_mode::ansi_x923,
+    lab1::padding_mode::pkcs7, lab1::padding_mode::iso_10126};
+
 const char *mode_name(lab1::cipher_mode m) {
   switch (m) {
   case lab1::cipher_mode::ecb:
@@ -154,41 +162,25 @@ const char *pad_name(lab1::padding_mode p) {
 }
 
 bool parse_mode(const std::string &s, lab1::cipher_mode &out) {
-  if (s == "ECB") {
-    out = lab1::cipher_mode::ecb;
-  } else if (s == "CBC") {
-    out = lab1::cipher_mode::cbc;
-  } else if (s == "PCBC") {
-    out = lab1::cipher_mode::pcbc;
-  } else if (s == "CFB") {
-    out = lab1::cipher_mode::cfb;
-  } else if (s == "OFB") {
-    out = lab1::cipher_mode::ofb;
-  } else if (s == "CTR") {
-    out = lab1::cipher_mode::ctr;
-  } else if (s == "RandomDelta") {
-    out = lab1::cipher_mode::random_delta;
-  } else {
-    return false;
+  for (auto mode : modes) {
+    if (s == mode_name(mode)) {
+      out = mode;
+      return true;
+    }
   }
-
-  return true;
+  return false;
 }
 
 bool parse_pad(const std::string &s, lab1::padding_mode &out) {
-  if (s == "Zeros") {
-    out = lab1::padding_mode::zeros;
-  } else if (s == "ANSI_X923" || s == "AnsiX923") {
-    out = lab1::padding_mode::ansi_x923;
-  } else if (s == "PKCS7") {
-    out = lab1::padding_mode::pkcs7;
-  } else if (s == "ISO_10126" || s == "ISO10126") {
-    out = lab1::padding_mode::iso_10126;
-  } else {
-    return false;
+  for (auto pad : pads) {
+    if (s == pad_name(pad) ||
+        (pad == lab1::padding_mode::ansi_x923 && s == "AnsiX923") ||
+        (pad == lab1::padding_mode::iso_10126 && s == "ISO10126")) {
+      out = pad;
+      return true;
+    }
   }
-
-  return true;
+  return false;
 }
 
 bool parse_algorithm(const std::string &s, RijndaelBlockSizeBits &block,
@@ -307,6 +299,119 @@ bool test_fips_and_256bit_block() {
   return ok;
 }
 
+int run_file(const fs::path &input_path, const fs::path &out_dir,
+             RijndaelBlockSizeBits block_bits, RijndaelKeySizeBits key_bits,
+             uint8_t gf_mod, lab1::cipher_mode file_mode,
+             lab1::padding_mode file_pad, const std::string &key_hex = {},
+             const std::string &iv_hex = {}) {
+  if (!fs::exists(input_path) || !fs::is_regular_file(input_path)) {
+    std::cerr << "Файл не найден: " << input_path.string() << "\n";
+
+    return 1;
+  }
+
+  auto cipher =
+      std::make_unique<rijndael_cipher>(block_bits, key_bits, gf_mod);
+
+  const std::size_t k_bytes = cipher->key_size_bytes();
+  const std::size_t b_bytes = cipher->block_size();
+
+  // Генерация или получение ключа
+  const std::vector<uint8_t> key =
+      key_hex.empty() ? generate_secure_random_bytes(k_bytes)
+                      : parse_hex(key_hex);
+
+  if (key.size() != k_bytes) {
+    std::cerr << "Длина ключа должна быть " << k_bytes << " байт\n";
+
+    return 2;
+  }
+
+  // Генерация или получение IV
+  std::optional<std::vector<uint8_t>> iv_opt;
+
+  if (file_mode != lab1::cipher_mode::ecb) {
+    std::vector<uint8_t> iv = iv_hex.empty()
+                                  ? generate_secure_random_bytes(b_bytes)
+                                  : parse_hex(iv_hex);
+
+    if (iv.size() != b_bytes) {
+      std::cerr << "Длина IV должна быть " << b_bytes << " байт\n";
+
+      return 2;
+    }
+
+    iv_opt = std::move(iv);
+  }
+
+  // Пути выходных файлов
+
+  const std::string base_name = input_path.filename().string();
+
+  const fs::path enc_path = out_dir / (base_name + ".enc");
+
+  const fs::path dec_path = out_dir / (base_name + ".dec");
+
+  // Контекст шифрования из lab1
+  lab1::cipher_context ctx(std::move(cipher), key, file_mode, file_pad,
+                           iv_opt,
+                           std::vector<uint64_t>{0x9E3779B97F4A7C15ULL});
+
+  // Шифрование и дешифрование
+  const uint64_t hash_before = hash_file_fnv1a(input_path);
+
+  const auto t0 = std::chrono::steady_clock::now();
+
+  ctx.encrypt(input_path, enc_path).get();
+  ctx.decrypt(enc_path, dec_path).get();
+
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+          .count();
+
+  const uint64_t hash_after = hash_file_fnv1a(dec_path);
+
+  // Вывод результатов
+  std::cout << "\nПараметры шифрования:\n"
+            << "Алгоритм: AES/Rijndael\n"
+            << "Размер блока: " << static_cast<std::size_t>(block_bits)
+            << " бит\n"
+            << "Размер ключа: " << static_cast<std::size_t>(key_bits)
+            << " бит\n"
+            << "Модуль GF(2^8): 0x" << std::hex << std::uppercase
+            << static_cast<int>(gf_mod) << std::dec << "\n"
+            << "Режим: " << mode_name(file_mode) << "\n"
+            << "Набивка: " << pad_name(file_pad) << "\n\n";
+
+  std::cout << "Ключ (hex): " << to_hex(key) << "\n";
+
+  if (iv_opt) {
+    std::cout << "IV (hex): " << to_hex(*iv_opt) << "\n";
+  }
+
+  std::cout << "\nХэш исходного файла: 0x" << std::hex << hash_before
+            << "\n";
+
+  std::cout << "Хэш расшифрованного файла: 0x" << hash_after << std::dec
+            << "\n";
+
+  std::cout << "Время шифрования и дешифрования: " << std::fixed
+            << std::setprecision(4) << elapsed << " с\n";
+
+  if (hash_before != hash_after) {
+    std::cerr << "\nОШИБКА: хэши исходного и расшифрованного "
+              << "файлов не совпадают!\n";
+
+    return 1;
+  }
+
+  std::cout << "\nРезультат: OK (файлы идентичны)\n"
+            << "Зашифрованный файл: " << enc_path.string() << "\n"
+            << "Расшифрованный файл: " << dec_path.string() << "\n";
+
+  return 0;
+}
+
 void print_help(const char *program) {
   std::cout << "Использование:\n"
             << "  " << program << " [параметры] <файл>\n\n"
@@ -357,10 +462,6 @@ int main(int argc, char *argv[]) {
     std::string key_hex;
     std::string iv_hex;
 
-    bool algo_selected = false;
-    bool block_selected = false;
-    bool key_selected = false;
-
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];
 
@@ -377,9 +478,7 @@ int main(int argc, char *argv[]) {
           return 2;
         }
 
-        algo_selected = true;
       }
-
       else if (arg.rfind("-mod=", 0) == 0) {
         if (!parse_mode(arg.substr(5), file_mode)) {
           std::cerr << "Неизвестный режим: " << arg.substr(5) << "\n";
@@ -387,7 +486,6 @@ int main(int argc, char *argv[]) {
           return 2;
         }
       }
-
       else if (arg.rfind("-pad=", 0) == 0) {
         if (!parse_pad(arg.substr(5), file_pad)) {
           std::cerr << "Неизвестная набивка: " << arg.substr(5) << "\n";
@@ -395,7 +493,6 @@ int main(int argc, char *argv[]) {
           return 2;
         }
       }
-
       else if (arg.rfind("-block=", 0) == 0) {
         if (!parse_block_bits(arg.substr(7), block_bits)) {
           std::cerr << "Неверный размер блока. "
@@ -404,9 +501,7 @@ int main(int argc, char *argv[]) {
           return 2;
         }
 
-        block_selected = true;
       }
-
       else if (arg.rfind("-key=", 0) == 0) {
         if (!parse_key_bits(arg.substr(5), key_bits)) {
           std::cerr << "Неверный размер ключа. "
@@ -415,9 +510,7 @@ int main(int argc, char *argv[]) {
           return 2;
         }
 
-        key_selected = true;
       }
-
       else if (arg.rfind("-gf-mod=", 0) == 0) {
         if (!parse_mod_byte(arg.substr(8), gf_mod)) {
           std::cerr << "Неверный модуль GF(2^8). "
@@ -426,15 +519,12 @@ int main(int argc, char *argv[]) {
           return 2;
         }
       }
-
       else if (arg.rfind("-key-hex=", 0) == 0) {
         key_hex = arg.substr(9);
       }
-
       else if (arg.rfind("-iv=", 0) == 0) {
         iv_hex = arg.substr(4);
       }
-
       else if (!arg.empty() && arg[0] != '-') {
         if (!input_path.empty()) {
           std::cerr << "Можно указать только один входной файл\n";
@@ -443,7 +533,6 @@ int main(int argc, char *argv[]) {
 
         input_path = arg;
       }
-
       else {
         std::cerr << "Неизвестный аргумент: " << arg << "\n";
         print_help(argv[0]);
@@ -451,119 +540,9 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    (void)algo_selected;
-    (void)block_selected;
-    (void)key_selected;
-
-    if (!input_path.empty()) {
-      if (!fs::exists(input_path) || !fs::is_regular_file(input_path)) {
-        std::cerr << "Файл не найден: " << input_path.string() << "\n";
-
-        return 1;
-      }
-
-      auto cipher =
-          std::make_unique<rijndael_cipher>(block_bits, key_bits, gf_mod);
-
-      const std::size_t k_bytes = cipher->key_size_bytes();
-      const std::size_t b_bytes = cipher->block_size();
-
-      // Генерация или получение ключа
-      const std::vector<uint8_t> key =
-          key_hex.empty() ? generate_secure_random_bytes(k_bytes)
-                          : parse_hex(key_hex);
-
-      if (key.size() != k_bytes) {
-        std::cerr << "Длина ключа должна быть " << k_bytes << " байт\n";
-
-        return 2;
-      }
-
-      // Генерация или получение IV
-      std::optional<std::vector<uint8_t>> iv_opt;
-
-      if (file_mode != lab1::cipher_mode::ecb) {
-        std::vector<uint8_t> iv = iv_hex.empty()
-                                      ? generate_secure_random_bytes(b_bytes)
-                                      : parse_hex(iv_hex);
-
-        if (iv.size() != b_bytes) {
-          std::cerr << "Длина IV должна быть " << b_bytes << " байт\n";
-
-          return 2;
-        }
-
-        iv_opt = std::move(iv);
-      }
-
-      // Пути выходных файлов
-      const fs::path cur_dir = fs::current_path();
-
-      const std::string base_name = input_path.filename().string();
-
-      const fs::path enc_path = cur_dir / (base_name + ".enc");
-
-      const fs::path dec_path = cur_dir / (base_name + ".dec");
-
-      // Контекст шифрования из lab1
-      lab1::cipher_context ctx(std::move(cipher), key, file_mode, file_pad,
-                               iv_opt,
-                               std::vector<uint64_t>{0x9E3779B97F4A7C15ULL});
-
-      // Шифрование и дешифрование
-      const uint64_t hash_before = hash_file_fnv1a(input_path);
-
-      const auto t0 = std::chrono::steady_clock::now();
-
-      ctx.encrypt(input_path, enc_path).get();
-      ctx.decrypt(enc_path, dec_path).get();
-
-      const double elapsed =
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
-              .count();
-
-      const uint64_t hash_after = hash_file_fnv1a(dec_path);
-
-      // Вывод результатов
-      std::cout << "\nПараметры шифрования:\n"
-                << "Алгоритм: AES/Rijndael\n"
-                << "Размер блока: " << static_cast<std::size_t>(block_bits)
-                << " бит\n"
-                << "Размер ключа: " << static_cast<std::size_t>(key_bits)
-                << " бит\n"
-                << "Модуль GF(2^8): 0x" << std::hex << std::uppercase
-                << static_cast<int>(gf_mod) << std::dec << "\n"
-                << "Режим: " << mode_name(file_mode) << "\n"
-                << "Набивка: " << pad_name(file_pad) << "\n\n";
-
-      std::cout << "Ключ (hex): " << to_hex(key) << "\n";
-
-      if (iv_opt) {
-        std::cout << "IV (hex): " << to_hex(*iv_opt) << "\n";
-      }
-
-      std::cout << "\nХэш исходного файла: 0x" << std::hex << hash_before
-                << "\n";
-
-      std::cout << "Хэш расшифрованного файла: 0x" << hash_after << std::dec
-                << "\n";
-
-      std::cout << "Время шифрования и дешифрования: " << std::fixed
-                << std::setprecision(4) << elapsed << " с\n";
-
-      if (hash_before != hash_after) {
-        std::cerr << "\nОШИБКА: хэши исходного и расшифрованного "
-                  << "файлов не совпадают!\n";
-
-        return 1;
-      }
-
-      std::cout << "\nРезультат: OK (файлы идентичны)\n"
-                << "Зашифрованный файл: " << enc_path.string() << "\n"
-                << "Расшифрованный файл: " << dec_path.string() << "\n";
-
-      return 0;
-    }
+    if (!input_path.empty())
+      return run_file(input_path, fs::current_path(), block_bits, key_bits,
+                      gf_mod, file_mode, file_pad, key_hex, iv_hex);
 
     GF256Service gf;
     const auto irr_list = gf.get_all_irreducible_deg8();
@@ -603,6 +582,12 @@ int main(int argc, char *argv[]) {
     }
 
     all_ok &= check(caught_mul, "Исключение при приводимом модуле в multiply");
+
+    try {
+      gf.inverse(0x02U, 0x00U);
+      all_ok &= check(false, "Ожидалось исключение для inverse");
+    } catch (const ReducibleModulusException &) {
+    }
 
     // Факторизация полинома степени 70
     BinaryPoly high_poly;
@@ -657,16 +642,6 @@ int main(int argc, char *argv[]) {
 
     const auto prng_data = make_prng_bytes(1024, 20261215ULL);
 
-    const std::array<lab1::cipher_mode, 7> modes = {
-        lab1::cipher_mode::ecb,         lab1::cipher_mode::cbc,
-        lab1::cipher_mode::pcbc,        lab1::cipher_mode::cfb,
-        lab1::cipher_mode::ofb,         lab1::cipher_mode::ctr,
-        lab1::cipher_mode::random_delta};
-
-    const std::array<lab1::padding_mode, 4> pads = {
-        lab1::padding_mode::zeros, lab1::padding_mode::ansi_x923,
-        lab1::padding_mode::pkcs7, lab1::padding_mode::iso_10126};
-
     const std::array<std::pair<RijndaelBlockSizeBits, RijndaelKeySizeBits>, 3>
         configs = {
             {{RijndaelBlockSizeBits::Bits128, RijndaelKeySizeBits::Bits128},
@@ -712,93 +687,26 @@ int main(int argc, char *argv[]) {
                 << ": 7 режимов x 4 набивки OK\n";
     }
 
-    fs::path samples_dir = "samples";
-
-    if (!fs::exists(samples_dir)) {
-      samples_dir = "../samples";
-    }
-
-    if (fs::exists(samples_dir) && fs::is_directory(samples_dir)) {
-
-      const fs::path tmp_out =
-          fs::temp_directory_path() / "lab3_real_files_check";
-
-      fs::create_directories(tmp_out);
-
-      struct SampleCfg {
-        std::string filename;
-        RijndaelBlockSizeBits b;
-        RijndaelKeySizeBits k;
-        uint8_t mod;
-        lab1::cipher_mode mode;
-        lab1::padding_mode pad;
-      };
-
-      const std::vector<SampleCfg> sample_cases = {
-          {"notes.txt", RijndaelBlockSizeBits::Bits128,
-           RijndaelKeySizeBits::Bits128, 0x1BU, lab1::cipher_mode::cbc,
-           lab1::padding_mode::pkcs7},
-          {"track.wav", RijndaelBlockSizeBits::Bits192,
-           RijndaelKeySizeBits::Bits192, irr_list[3], lab1::cipher_mode::ctr,
-           lab1::padding_mode::ansi_x923},
-          {"photo.png", RijndaelBlockSizeBits::Bits256,
-           RijndaelKeySizeBits::Bits256, irr_list[7], lab1::cipher_mode::pcbc,
-           lab1::padding_mode::iso_10126},
-          {"clip.mp4", RijndaelBlockSizeBits::Bits128,
-           RijndaelKeySizeBits::Bits256, irr_list[12], lab1::cipher_mode::ofb,
-           lab1::padding_mode::zeros}};
-
-      for (const auto &sc : sample_cases) {
-        const fs::path src = samples_dir / sc.filename;
-
-        if (!fs::exists(src)) {
-          continue;
-        }
-
-        const fs::path enc = tmp_out / (sc.filename + ".enc");
-
-        const fs::path dec = tmp_out / (sc.filename + ".dec");
-
-        auto c = std::make_unique<rijndael_cipher>(sc.b, sc.k, sc.mod);
-
-        const auto key = generate_secure_random_bytes(c->key_size_bytes());
-
-        std::optional<std::vector<uint8_t>> iv;
-
-        if (sc.mode != lab1::cipher_mode::ecb) {
-          iv = generate_secure_random_bytes(c->block_size());
-        }
-
-        lab1::cipher_context ctx(std::move(c), key, sc.mode, sc.pad, iv,
-                                 std::vector<uint64_t>{0x9E3779B97F4A7C15ULL});
-
-        const uint64_t h1 = hash_file_fnv1a(src);
-
-        const auto t0 = std::chrono::steady_clock::now();
-
-        ctx.encrypt(src, enc).get();
-        ctx.decrypt(enc, dec).get();
-
-        const double ms = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - t0)
-                              .count();
-
-        const uint64_t h2 = hash_file_fnv1a(dec);
-
-        all_ok &= check(h1 == h2, "Хэши файла не совпали: " + sc.filename);
-
-        std::cout << "Файл [" << sc.filename << "] (" << fs::file_size(src)
-                  << " байт) | " << mode_name(sc.mode) << " / "
-                  << pad_name(sc.pad) << " | хэш=0x" << std::hex << h1
-                  << std::dec << " | " << std::fixed << std::setprecision(2)
-                  << ms << " мс -> " << (h1 == h2 ? "OK" : "FAILED") << "\n";
+    const fs::path samples = LAB3_SAMPLES_DIR;
+    const auto tmp = fs::temp_directory_path() /
+                     ("lab3_" + to_hex(generate_secure_random_bytes(8)));
+    if (!fs::create_directory(tmp))
+      throw std::runtime_error("Не удалось создать временный каталог");
+    try {
+      std::size_t i = 0;
+      for (const auto &entry : fs::directory_iterator(samples)) {
+        if (!entry.is_regular_file()) continue;
+        const auto [block, key] = configs[i % configs.size()];
+        all_ok &= run_file(entry.path(), tmp, block, key, irr_list[i % irr_list.size()],
+                           modes[i % modes.size()], pads[i % pads.size()]) == 0;
+        ++i;
       }
-
-      fs::remove_all(tmp_out);
-    } else {
-      std::cout << "Каталог samples не найден. "
-                << "Проверка реальных файлов пропущена.\n";
+      all_ok &= check(i > 0, "Каталог samples пуст");
+    } catch (...) {
+      fs::remove_all(tmp);
+      throw;
     }
+    fs::remove_all(tmp);
 
     if (!all_ok) {
       std::cerr << "\nОбнаружены ошибки при проверке!\n";

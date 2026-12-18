@@ -4,6 +4,7 @@ project(lab3_rijndael LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Threads REQUIRED)
 
@@ -18,6 +19,8 @@ target_include_directories(rijndael_demo PRIVATE
     include
     ../lab1/include
 )
+
+target_compile_definitions(rijndael_demo PRIVATE LAB3_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples")
 
 target_link_libraries(rijndael_demo PRIVATE Threads::Threads)
 
